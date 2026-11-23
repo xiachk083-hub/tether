@@ -1,0 +1,15 @@
+{
+  "workspaces": {
+    "my-app": {
+      "root": "/path/to/my-app",
+      "description": "Primary application repository",
+      "read_only": false
+    },
+    "docs": {
+      "root": "/path/to/docs",
+      "description": "Documentation repository (read-only)",
+      "read_only": true,
+      "extra_allowed_cmds": []
+    }
+  }
+}

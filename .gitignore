@@ -1,0 +1,17 @@
+# Runtime state and local-only configuration
+/data/
+/config/workspaces.json
+
+# Build artifacts
+/tether.exe
+/tether
+*.test
+*.out
+*.tmp
+.coverage/
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
