@@ -36,9 +36,17 @@ func main() {
 func run(args []string) error {
 	if len(args) == 0 {
 		printUsage(os.Stderr)
-		return errors.New("a subcommand is required (serve, health, workspaces, version)")
+		return errors.New("a subcommand is required (up, down, status, serve, health, workspaces, install-path, version)")
 	}
 	switch args[0] {
+	case "up":
+		return runUp(args[1:])
+	case "down":
+		return runDown(args[1:])
+	case "status":
+		return runStatus(args[1:])
+	case "install-path":
+		return runInstallPath(args[1:])
 	case "serve":
 		return runServe(args[1:])
 	case "health":
@@ -61,47 +69,52 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `tether - local Agent Harness over MCP Streamable HTTP
 
 Usage:
-  tether serve      [--addr 127.0.0.1:8795]
-  tether health     [--addr 127.0.0.1:8795]
+  tether up           [--addr 127.0.0.1:8795] [--tunnel=true] [--protocol http2] [--token ...]
+  tether status       [--addr 127.0.0.1:8795]
+  tether down
+  tether install-path Add tether directory to User PATH (Windows)
+  tether serve        [--addr 127.0.0.1:8795]
+  tether health       [--addr 127.0.0.1:8795]
   tether workspaces
   tether version
 
 Environment:
-  TETHER_ADDR                  listen address for serve (default 127.0.0.1:8795)
+  TETHER_ADDR                  listen address for serve/up (default 127.0.0.1:8795)
   TETHER_WORKSPACES_FILE       workspace JSON path
-  TETHER_DATA_DIR              directory holding oauth.json
+  TETHER_DATA_DIR              directory holding oauth.json and state.json
   TETHER_PUBLIC_URL            external base URL for OAuth metadata
+  TETHER_TUNNEL_TOKEN          optional Cloudflare Named Tunnel token for tether up
   TETHER_ACCESS_TOKEN_TTL      access-token lifetime in seconds (default 604800)
   TETHER_REFRESH_TOKEN_TTL     refresh-token lifetime in seconds (default 2592000)`)
 }
 
-func defaultAddress() string {
-	if value := strings.TrimSpace(os.Getenv("TETHER_ADDR")); value != "" {
-		return value
-	}
-	return defaultAddr
+type runningServer struct {
+	server   *http.Server
+	listener net.Listener
 }
 
-func runServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	addr := fs.String("addr", defaultAddress(), "listen address")
-	if err := fs.Parse(args); err != nil {
+func (rs *runningServer) serve() error {
+	return rs.server.Serve(rs.listener)
+}
+
+func (rs *runningServer) shutdown(ctx context.Context) error {
+	if err := rs.server.Shutdown(ctx); err != nil {
+		_ = rs.server.Close()
 		return err
 	}
-	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
-	}
+	return nil
+}
 
+func startHTTPServer(addr string) (*runningServer, string, error) {
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	accessTTL := time.Duration(config.EnvSeconds("TETHER_ACCESS_TOKEN_TTL", 604800)) * time.Second
 	refreshTTL := time.Duration(config.EnvSeconds("TETHER_REFRESH_TOKEN_TTL", 2592000)) * time.Second
 	store, err := oauth.OpenStore(cfg.OAuthPath(), accessTTL, refreshTTL)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	oauthHandler := oauth.NewHandler(store, os.Getenv("TETHER_PUBLIC_URL"), func() []oauth.WorkspaceInfo {
 		workspaces := cfg.Workspaces()
@@ -142,9 +155,9 @@ func runServe(args []string) error {
 	})
 	mux.Handle("/mcp", oauthHandler.RequireBearer(mcpHandler))
 
-	listener, err := net.Listen("tcp", *addr)
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("listen on %s: %w", *addr, err)
+		return nil, "", fmt.Errorf("listen on %s: %w", addr, err)
 	}
 	actualAddr := listener.Addr().String()
 	server := &http.Server{
@@ -165,11 +178,37 @@ func runServe(args []string) error {
 		fmt.Fprintf(os.Stdout, "  Public URL:          %s\n", strings.TrimRight(publicURL, "/"))
 	}
 
+	return &runningServer{server: server, listener: listener}, actualAddr, nil
+}
+
+func defaultAddress() string {
+	if value := strings.TrimSpace(os.Getenv("TETHER_ADDR")); value != "" {
+		return value
+	}
+	return defaultAddr
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	addr := fs.String("addr", defaultAddress(), "listen address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	rs, _, err := startHTTPServer(*addr)
+	if err != nil {
+		return err
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- server.Serve(listener)
+		serveErr <- rs.serve()
 	}()
 	select {
 	case err := <-serveErr:
@@ -178,14 +217,12 @@ func runServe(args []string) error {
 		}
 		return nil
 	case <-ctx.Done():
-		// Restore the default signal behavior after the first interrupt.
 		stop()
 	}
 	fmt.Fprintln(os.Stdout, "shutting down...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		_ = server.Close()
+	if err := rs.shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
